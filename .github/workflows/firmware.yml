@@ -1,0 +1,58 @@
+name: Compilar firmware Geko
+on:
+  workflow_dispatch:
+    inputs:
+      pantalla:
+        description: "Tamaño de la pantalla ST7789"
+        type: choice
+        default: LCD_ST7789_240X240_7PIN
+        options: [LCD_ST7789_240X320, LCD_ST7789_240X240, LCD_ST7789_240X240_7PIN, LCD_ST7789_240X280, LCD_ST7789_170X320]
+      idioma:
+        description: "Idioma de los textos y sonidos del aparato"
+        type: choice
+        default: ES_ES
+        options: [ES_ES, EN_US, PT_BR]
+
+jobs:
+  firmware:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Liberar espacio en disco
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
+          sudo docker image prune -af
+          df -h /
+      - uses: actions/checkout@v4
+      - name: Descargar Xiaozhi (versión fija)
+        run: |
+          git init -q xz
+          git -C xz fetch -q --depth 1 https://github.com/78/xiaozhi-esp32 64fce182127080bcb7854c13206dc37a60ccd217
+          git -C xz checkout -q FETCH_HEAD
+      - name: Añadir Geko y compilar
+        env:
+          PANTALLA: ${{ inputs.pantalla }}
+          IDIOMA: ${{ inputs.idioma }}
+        run: |
+          cat > compilar.sh <<'FIN'
+          set -eo pipefail
+          source "$IDF_PATH/export.sh"
+          git config --global --add safe.directory '*'
+          python apply_geko.py xz
+          cp sdkconfig.geko xz/sdkconfig.defaults.board
+          printf 'CONFIG_%s=y\nCONFIG_LANGUAGE_%s=y\n' "$PANTALLA" "$IDIOMA" >> xz/sdkconfig.defaults.board
+          cd xz
+          idf.py -DIDF_TARGET=esp32s3 -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.board" -DBOARD_NAME=geko reconfigure
+          grep -q '^CONFIG_BOARD_TYPE_GEKO=y' sdkconfig
+          grep -q '^CONFIG_USE_CUSTOM_WAKE_WORD=y' sdkconfig
+          grep -q '^CONFIG_SR_MN_EN_MULTINET7_QUANT=y' sdkconfig
+          idf.py build
+          idf.py merge-bin
+          cp build/merged-binary.bin ../geko-firmware.bin
+          df -h .
+          FIN
+          docker run --rm -e PANTALLA -e IDIOMA -v "$PWD:/work" -w /work espressif/idf:release-v6.1 bash compilar.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: geko-firmware
+          path: geko-firmware.bin
+          if-no-files-found: error
