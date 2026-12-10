@@ -1,0 +1,22 @@
+{
+  "mcp_endpoint": "wss://api.xiaozhi.me/mcp/?token=PEGA_AQUI_TU_TOKEN",
+  "telegram_token": "",
+  "telegram_chat_id": 0,
+  "geko_ip": "192.168.1.50",
+  "geko_pin": "000000",
+  "ia": {
+    "url": "",
+    "api_key": "",
+    "modelo": ""
+  },
+  "apps": {
+    "spotify": "spotify:",
+    "youtube": "https://www.youtube.com",
+    "google": "https://www.google.com",
+    "whatsapp": "https://web.whatsapp.com",
+    "chrome": "chrome",
+    "calculadora": "calc",
+    "bloc de notas": "notepad",
+    "explorador": "explorer"
+  }
+}

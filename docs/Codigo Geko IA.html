@@ -1,0 +1,1558 @@
+<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Geko IA código</title><style>body{background:#0b0d11;color:#eef;font:15px system-ui;max-width:900px;margin:auto;padding:16px}h1,h2,a{color:#a6ff3d}h2{font-size:16px;margin-top:30px}pre{background:#161a21;padding:12px;border-radius:8px;overflow:auto;font-size:12.5px}button{background:#a6ff3d;border:0;border-radius:6px;padding:6px 14px;font-weight:600}</style><h1>Geko IA · Todo el código</h1><ul><li><a href="#f0">geko/config.h</a></li><li><a href="#f1">geko/geko_board.cc</a></li><li><a href="#f2">geko/geko_core.h</a></li><li><a href="#f3">geko/geko_core.cc</a></li><li><a href="#f4">geko/geko_logic.h</a></li><li><a href="#f5">geko/geko_web.cc</a></li><li><a href="#f6">geko/geko_page.h</a></li><li><a href="#f7">geko/config.json</a></li><li><a href="#f8">apply_geko.py</a></li><li><a href="#f9">sdkconfig.geko</a></li><li><a href="#f10">.github/workflows/firmware.yml</a></li><li><a href="#f11">pc/geko_pc.py</a></li><li><a href="#f12">pc/config.ejemplo.json</a></li><li><a href="#f13">pc/requirements.txt</a></li><li><a href="#f14">pc/iniciar.bat</a></li></ul><h2 id="f0">geko/config.h</h2><button onclick="c(this)">Copiar</button><pre>// Geko IA - pines para ESP32-S3 N16R8 (según tu esquema, sin LED externo)
+#ifndef _BOARD_CONFIG_H_
+#define _BOARD_CONFIG_H_
+
+#include &lt;driver/gpio.h&gt;
+
+#define AUDIO_INPUT_SAMPLE_RATE  16000
+#define AUDIO_OUTPUT_SAMPLE_RATE 24000
+
+// Micrófono INMP441 (VDD 3V3, GND y L/R a GND)
+#define AUDIO_I2S_MIC_GPIO_SCK  GPIO_NUM_42
+#define AUDIO_I2S_MIC_GPIO_WS   GPIO_NUM_40
+#define AUDIO_I2S_MIC_GPIO_DIN  GPIO_NUM_41
+
+// Amplificador MAX98357A (VIN 5V, GND)
+#define AUDIO_I2S_SPK_GPIO_BCLK GPIO_NUM_47
+#define AUDIO_I2S_SPK_GPIO_LRCK GPIO_NUM_48
+#define AUDIO_I2S_SPK_GPIO_DOUT GPIO_NUM_21
+
+// Botones (la otra pata a GND)
+#define BOOT_BUTTON_GPIO        GPIO_NUM_0
+#define VOLUME_UP_BUTTON_GPIO   GPIO_NUM_38
+#define VOLUME_DOWN_BUTTON_GPIO GPIO_NUM_39
+
+// Pantalla ST7789 (VCC 3V3, GND)
+#define DISPLAY_MOSI_PIN        GPIO_NUM_8
+#define DISPLAY_CLK_PIN         GPIO_NUM_9
+#define DISPLAY_CS_PIN          GPIO_NUM_11
+#define DISPLAY_DC_PIN          GPIO_NUM_12
+#define DISPLAY_RST_PIN         GPIO_NUM_13
+#define DISPLAY_BACKLIGHT_PIN   GPIO_NUM_10   // BLK: luz de la pantalla
+#define DISPLAY_BACKLIGHT_OUTPUT_INVERT false
+
+// Tamaño de pantalla: se elige al compilar
+#if defined(CONFIG_LCD_ST7789_240X240) || defined(CONFIG_LCD_ST7789_240X240_7PIN)
+#define DISPLAY_WIDTH    240
+#define DISPLAY_HEIGHT   240
+#define DISPLAY_OFFSET_X 0
+#define DISPLAY_OFFSET_Y 0
+#elif defined(CONFIG_LCD_ST7789_240X280)
+#define DISPLAY_WIDTH    240
+#define DISPLAY_HEIGHT   280
+#define DISPLAY_OFFSET_X 0
+#define DISPLAY_OFFSET_Y 20
+#elif defined(CONFIG_LCD_ST7789_170X320)
+#define DISPLAY_WIDTH    170
+#define DISPLAY_HEIGHT   320
+#define DISPLAY_OFFSET_X 35
+#define DISPLAY_OFFSET_Y 0
+#else  // 240x320
+#define DISPLAY_WIDTH    240
+#define DISPLAY_HEIGHT   320
+#define DISPLAY_OFFSET_X 0
+#define DISPLAY_OFFSET_Y 0
+#endif
+
+#if defined(CONFIG_LCD_ST7789_240X240_7PIN)
+#define DISPLAY_SPI_MODE 3
+#else
+#define DISPLAY_SPI_MODE 0
+#endif
+
+#define DISPLAY_MIRROR_X     false
+#define DISPLAY_MIRROR_Y     false
+#define DISPLAY_SWAP_XY      false
+#define DISPLAY_INVERT_COLOR true    // si los colores salen en negativo, pon false
+#define DISPLAY_RGB_ORDER    LCD_RGB_ELEMENT_ORDER_RGB
+
+#endif
+</pre><h2 id="f1">geko/geko_board.cc</h2><button onclick="c(this)">Copiar</button><pre>// Placa &quot;Geko IA&quot;: ESP32-S3 N16R8 + ST7789 + INMP441 + MAX98357A + 2 botones
+#include &quot;wifi_board.h&quot;
+#include &quot;codecs/no_audio_codec.h&quot;
+#include &quot;display/lcd_display.h&quot;
+#include &quot;application.h&quot;
+#include &quot;button.h&quot;
+#include &quot;backlight.h&quot;
+#include &quot;config.h&quot;
+#include &quot;geko_core.h&quot;
+
+#include &lt;esp_log.h&gt;
+#include &lt;esp_lcd_panel_io.h&gt;
+#include &lt;esp_lcd_panel_ops.h&gt;
+#include &lt;esp_lcd_panel_vendor.h&gt;
+#include &lt;driver/spi_common.h&gt;
+
+// Pantalla que además guarda la conversación para verla en la página web
+class GekoDisplay : public SpiLcdDisplay {
+public:
+    using SpiLcdDisplay::SpiLcdDisplay;
+    void SetChatMessage(const char* role, const char* content) override {
+        GekoCore::Get().AddChat(role, content);
+        SpiLcdDisplay::SetChatMessage(role, content);
+    }
+};
+
+class GekoBoard : public WifiBoard {
+private:
+    Button boot_button_;
+    Button volume_up_button_;
+    Button volume_down_button_;
+    LcdDisplay* display_ = nullptr;
+
+    void InitializeDisplay() {
+        spi_bus_config_t bus = {};
+        bus.mosi_io_num = DISPLAY_MOSI_PIN;
+        bus.miso_io_num = GPIO_NUM_NC;
+        bus.sclk_io_num = DISPLAY_CLK_PIN;
+        bus.quadwp_io_num = GPIO_NUM_NC;
+        bus.quadhd_io_num = GPIO_NUM_NC;
+        bus.max_transfer_sz = DISPLAY_WIDTH * DISPLAY_HEIGHT * sizeof(uint16_t);
+        ESP_ERROR_CHECK(spi_bus_initialize(SPI3_HOST, &amp;bus, SPI_DMA_CH_AUTO));
+
+        esp_lcd_panel_io_handle_t panel_io = nullptr;
+        esp_lcd_panel_io_spi_config_t io = {};
+        io.cs_gpio_num = DISPLAY_CS_PIN;
+        io.dc_gpio_num = DISPLAY_DC_PIN;
+        io.spi_mode = DISPLAY_SPI_MODE;
+        io.pclk_hz = 40 * 1000 * 1000;
+        io.trans_queue_depth = 10;
+        io.lcd_cmd_bits = 8;
+        io.lcd_param_bits = 8;
+        ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(SPI3_HOST, &amp;io, &amp;panel_io));
+
+        esp_lcd_panel_handle_t panel = nullptr;
+        esp_lcd_panel_dev_config_t dev = {};
+        dev.reset_gpio_num = DISPLAY_RST_PIN;
+        dev.rgb_ele_order = DISPLAY_RGB_ORDER;
+        dev.bits_per_pixel = 16;
+        ESP_ERROR_CHECK(esp_lcd_new_panel_st7789(panel_io, &amp;dev, &amp;panel));
+        ESP_ERROR_CHECK(esp_lcd_panel_reset(panel));
+        ESP_ERROR_CHECK(esp_lcd_panel_init(panel));
+        ESP_ERROR_CHECK(esp_lcd_panel_invert_color(panel, DISPLAY_INVERT_COLOR));
+        ESP_ERROR_CHECK(esp_lcd_panel_swap_xy(panel, DISPLAY_SWAP_XY));
+        ESP_ERROR_CHECK(esp_lcd_panel_mirror(panel, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y));
+
+        display_ = new GekoDisplay(panel_io, panel, DISPLAY_WIDTH, DISPLAY_HEIGHT,
+                                   DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X,
+                                   DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
+    }
+
+    void InitializeButtons() {
+        boot_button_.OnClick([this]() {
+            auto&amp; app = Application::GetInstance();
+            if (app.GetDeviceState() == kDeviceStateStarting) {
+                EnterWifiConfigMode();
+                return;
+            }
+            app.Schedule([]() {
+                if (!GekoCore::Get().StopRinging()) {
+                    Application::GetInstance().ToggleChatState();
+                }
+            });
+        });
+        // Toque corto: +/-10. Mantener: máximo o mínimo
+        auto volume = [](int delta) {
+            Application::GetInstance().Schedule([delta]() { GekoCore::Get().ChangeVolume(delta); });
+        };
+        volume_up_button_.OnClick([volume]() { volume(10); });
+        volume_up_button_.OnLongPress([volume]() { volume(100); });
+        volume_down_button_.OnClick([volume]() { volume(-10); });
+        volume_down_button_.OnLongPress([volume]() { volume(-100); });
+    }
+
+public:
+    GekoBoard()
+        : boot_button_(BOOT_BUTTON_GPIO),
+          volume_up_button_(VOLUME_UP_BUTTON_GPIO),
+          volume_down_button_(VOLUME_DOWN_BUTTON_GPIO) {
+        InitializeDisplay();
+        InitializeButtons();
+        GekoCore::Get().Init(display_);
+        GetBacklight()-&gt;RestoreBrightness();
+    }
+
+    void SetNetworkEventCallback(NetworkEventCallback callback) override {
+        WifiBoard::SetNetworkEventCallback(
+            [callback](NetworkEvent event, const std::string&amp; data) {
+                if (event == NetworkEvent::WifiConfigModeEnter) GekoCore::Get().OnConfigMode();
+                if (callback) callback(event, data);
+                if (event == NetworkEvent::Connected) GekoCore::Get().OnConnected();
+            });
+    }
+
+    AudioCodec* GetAudioCodec() override {
+        static NoAudioCodecSimplex codec(
+            AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
+            AUDIO_I2S_SPK_GPIO_BCLK, AUDIO_I2S_SPK_GPIO_LRCK, AUDIO_I2S_SPK_GPIO_DOUT, I2S_STD_SLOT_RIGHT,
+            AUDIO_I2S_MIC_GPIO_SCK, AUDIO_I2S_MIC_GPIO_WS, AUDIO_I2S_MIC_GPIO_DIN, I2S_STD_SLOT_LEFT);
+        return &amp;codec;
+    }
+
+    Display* GetDisplay() override { return display_; }
+
+    Backlight* GetBacklight() override {
+        static PwmBacklight backlight(DISPLAY_BACKLIGHT_PIN, DISPLAY_BACKLIGHT_OUTPUT_INVERT);
+        return &amp;backlight;
+    }
+};
+
+DECLARE_BOARD(GekoBoard);
+</pre><h2 id="f2">geko/geko_core.h</h2><button onclick="c(this)">Copiar</button><pre>#pragma once
+#include &lt;deque&gt;
+#include &lt;mutex&gt;
+#include &lt;string&gt;
+#include &lt;vector&gt;
+
+#include &lt;cJSON.h&gt;
+#include &lt;esp_timer.h&gt;
+
+#include &quot;geko_logic.h&quot;
+
+class Display;
+
+// Funciones propias de Geko: hora, alarmas, recordatorios, compañía y volumen
+class GekoCore {
+public:
+    static GekoCore&amp; Get() { static GekoCore core; return core; }
+
+    void Init(Display* display);
+    void OnConnected();
+    void OnConfigMode();
+
+    void ChangeVolume(int delta);
+    void SetVolume(int volume);
+    bool StopRinging();                       // true si había algo sonando
+    void AddChat(const char* role, const char* text);
+
+    // Ejecuta una orden ({&quot;cmd&quot;:&quot;...&quot;}). La usan la página web y la IA.
+    std::string Command(const cJSON* json, bool&amp; ok);
+    std::string StateJson();
+    const std::string&amp; pin() const { return pin_; }
+
+private:
+    GekoCore() = default;
+    void Load();
+    void SaveLocked();
+    void Tick();
+    void Companion(time_t now, const struct tm&amp; local);
+    void Ring(const std::string&amp; text);
+    void ShowVolumeBar(int volume);
+    void RegisterTools();
+    std::string AddItemLocked(geko::Item item, bool&amp; ok);
+
+    std::mutex mutex_;
+    Display* display_ = nullptr;
+    std::vector&lt;geko::Item&gt; items_;
+    std::deque&lt;std::pair&lt;std::string, std::string&gt;&gt; chat_;
+    std::deque&lt;std::string&gt; pending_;         // avisos esperando a que Geko esté libre
+    std::vector&lt;std::pair&lt;int, std::string&gt;&gt; events_;
+    int next_id_ = 1;
+    int event_seq_ = 0;
+    std::string country_ = &quot;CO&quot;;
+    std::string pin_;
+    std::string ringing_text_;
+    int ring_seconds_ = 0;
+    int water_minutes_ = 0;
+    int64_t next_water_ = 0;
+    int pomodoro_phase_ = 0;                  // 0 apagado, 1 trabajo, 2 descanso
+    int64_t pomodoro_end_ = 0;
+    int idle_seconds_ = 0;
+    bool night_dim_ = true;
+    bool dimmed_ = false;
+    bool connected_once_ = false;
+    esp_timer_handle_t tick_timer_ = nullptr;
+    esp_timer_handle_t bar_timer_ = nullptr;
+    void* bar_ = nullptr;                     // lv_obj_t*
+};
+
+void GekoWebStart();
+void GekoWebStop();
+</pre><h2 id="f3">geko/geko_core.cc</h2><button onclick="c(this)">Copiar</button><pre>#include &quot;geko_core.h&quot;
+
+#include &lt;cstdlib&gt;
+#include &lt;cstring&gt;
+#include &lt;sys/time.h&gt;
+
+#include &lt;esp_log.h&gt;
+#include &lt;esp_netif.h&gt;
+#include &lt;esp_netif_sntp.h&gt;
+#include &lt;esp_random.h&gt;
+#include &lt;lvgl.h&gt;
+
+#include &quot;application.h&quot;
+#include &quot;assets/lang_config.h&quot;
+#include &quot;audio_codec.h&quot;
+#include &quot;backlight.h&quot;
+#include &quot;board.h&quot;
+#include &quot;display/display.h&quot;
+#include &quot;mcp_server.h&quot;
+#include &quot;settings.h&quot;
+
+#define TAG &quot;Geko&quot;
+
+using geko::Item;
+
+namespace {
+
+constexpr size_t kMaxItems = 20;
+constexpr size_t kMaxText = 80;
+constexpr size_t kMaxChat = 30;
+
+void ApplyCountry(const std::string&amp; code) {
+    const auto* c = geko::FindCountry(code);
+    setenv(&quot;TZ&quot;, c ? c-&gt;tz : &quot;&lt;-05&gt;5&quot;, 1);
+    tzset();
+}
+
+bool TimeIsValid(const struct tm&amp; t) { return t.tm_year &gt;= 2025 - 1900; }
+
+std::string LocalNow(const char* format) {
+    time_t now = time(nullptr);
+    struct tm local;
+    localtime_r(&amp;now, &amp;local);
+    char buf[40];
+    strftime(buf, sizeof(buf), format, &amp;local);
+    return buf;
+}
+
+std::string IpAddress() {
+    esp_netif_t* netif = esp_netif_get_handle_from_ifkey(&quot;WIFI_STA_DEF&quot;);
+    esp_netif_ip_info_t info;
+    if (netif == nullptr || esp_netif_get_ip_info(netif, &amp;info) != ESP_OK) return &quot;&quot;;
+    char buf[16];
+    snprintf(buf, sizeof(buf), IPSTR, IP2STR(&amp;info.ip));
+    return buf;
+}
+
+std::string GetStr(const cJSON* json, const char* key) {
+    const cJSON* item = cJSON_GetObjectItem(json, key);
+    return cJSON_IsString(item) ? item-&gt;valuestring : &quot;&quot;;
+}
+
+int GetInt(const cJSON* json, const char* key, int fallback) {
+    const cJSON* item = cJSON_GetObjectItem(json, key);
+    return cJSON_IsNumber(item) ? item-&gt;valueint : fallback;
+}
+
+cJSON* ItemToJson(const Item&amp; i) {
+    cJSON* o = cJSON_CreateObject();
+    cJSON_AddNumberToObject(o, &quot;id&quot;, i.id);
+    cJSON_AddNumberToObject(o, &quot;type&quot;, i.type);
+    cJSON_AddNumberToObject(o, &quot;hour&quot;, i.hour);
+    cJSON_AddNumberToObject(o, &quot;minute&quot;, i.minute);
+    cJSON_AddNumberToObject(o, &quot;days&quot;, i.days);
+    cJSON_AddNumberToObject(o, &quot;at&quot;, static_cast&lt;double&gt;(i.at));
+    cJSON_AddBoolToObject(o, &quot;enabled&quot;, i.enabled);
+    cJSON_AddStringToObject(o, &quot;text&quot;, i.text.c_str());
+    return o;
+}
+
+std::string Dump(cJSON* root) {
+    char* raw = cJSON_PrintUnformatted(root);
+    std::string out = raw ? raw : &quot;{}&quot;;
+    cJSON_free(raw);
+    cJSON_Delete(root);
+    return out;
+}
+
+}  // namespace
+
+void GekoCore::Init(Display* display) {
+    display_ = display;
+    Load();
+    ApplyCountry(country_);
+    RegisterTools();
+
+    esp_timer_create_args_t tick = {};
+    tick.callback = [](void*) {
+        Application::GetInstance().Schedule([]() { GekoCore::Get().Tick(); });
+    };
+    tick.name = &quot;geko_tick&quot;;
+    ESP_ERROR_CHECK(esp_timer_create(&amp;tick, &amp;tick_timer_));
+    ESP_ERROR_CHECK(esp_timer_start_periodic(tick_timer_, 1000000));
+}
+
+void GekoCore::OnConnected() {
+    Application::GetInstance().Schedule([this]() {
+        if (!connected_once_) {
+            connected_once_ = true;
+            esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG(&quot;pool.ntp.org&quot;);
+            esp_netif_sntp_init(&amp;config);
+        }
+        GekoWebStart();
+        std::string info = &quot;Geko: http://&quot; + IpAddress() + &quot;  PIN &quot; + pin_;
+        ESP_LOGI(TAG, &quot;%s&quot;, info.c_str());
+        pending_.push_back(info);
+    });
+}
+
+void GekoCore::OnConfigMode() { GekoWebStop(); }
+
+void GekoCore::Load() {
+    Settings s(&quot;geko&quot;, true);
+    country_ = s.GetString(&quot;country&quot;, &quot;CO&quot;);
+    pin_ = s.GetString(&quot;pin&quot;, &quot;&quot;);
+    if (pin_.size() != 6) {
+        pin_ = std::to_string(100000 + esp_random() % 900000);
+        s.SetString(&quot;pin&quot;, pin_);
+    }
+    water_minutes_ = s.GetInt(&quot;water&quot;, 0);
+    night_dim_ = s.GetBool(&quot;night&quot;, true);
+
+    cJSON* array = cJSON_Parse(s.GetString(&quot;items&quot;, &quot;[]&quot;).c_str());
+    const cJSON* o = nullptr;
+    cJSON_ArrayForEach(o, array) {
+        Item i;
+        i.id = GetInt(o, &quot;id&quot;, 0);
+        i.type = GetInt(o, &quot;type&quot;, 0);
+        i.hour = GetInt(o, &quot;hour&quot;, 0);
+        i.minute = GetInt(o, &quot;minute&quot;, 0);
+        i.days = GetInt(o, &quot;days&quot;, 127);
+        const cJSON* at = cJSON_GetObjectItem(o, &quot;at&quot;);
+        i.at = cJSON_IsNumber(at) ? static_cast&lt;int64_t&gt;(at-&gt;valuedouble) : 0;
+        i.enabled = cJSON_IsTrue(cJSON_GetObjectItem(o, &quot;enabled&quot;));
+        i.text = GetStr(o, &quot;text&quot;);
+        if (i.id &gt;= next_id_) next_id_ = i.id + 1;
+        items_.push_back(i);
+    }
+    cJSON_Delete(array);
+}
+
+void GekoCore::SaveLocked() {
+    // Los recordatorios ya cumplidos se borran
+    std::erase_if(items_, [](const Item&amp; i) { return i.type == geko::kReminder &amp;&amp; !i.enabled; });
+    cJSON* array = cJSON_CreateArray();
+    for (const auto&amp; i : items_) cJSON_AddItemToArray(array, ItemToJson(i));
+    Settings s(&quot;geko&quot;, true);
+    s.SetString(&quot;items&quot;, Dump(array));
+}
+
+std::string GekoCore::AddItemLocked(Item item, bool&amp; ok) {
+    if (items_.size() &gt;= kMaxItems) {
+        ok = false;
+        return &quot;No caben más de 20 alarmas y recordatorios. Borra alguno.&quot;;
+    }
+    if (item.text.size() &gt; kMaxText) {
+        size_t cut = kMaxText;
+        while (cut &gt; 0 &amp;&amp; (item.text[cut] &amp; 0xC0) == 0x80) cut--;  // no partir tildes
+        item.text.resize(cut);
+    }
+    item.id = next_id_++;
+    items_.push_back(item);
+    SaveLocked();
+    ok = true;
+    return &quot;Guardado con el número &quot; + std::to_string(item.id);
+}
+
+std::string GekoCore::Command(const cJSON* json, bool&amp; ok) {
+    ok = true;
+    const std::string cmd = GetStr(json, &quot;cmd&quot;);
+    const std::string text = GetStr(json, &quot;text&quot;);
+    const time_t now = time(nullptr);
+
+    if (cmd == &quot;stop&quot;) {
+        Application::GetInstance().Schedule([this]() { StopRinging(); });
+        return &quot;Listo&quot;;
+    }
+    if (cmd == &quot;volume&quot;) {
+        int v = GetInt(json, &quot;value&quot;, -1);
+        if (v &lt; 0 || v &gt; 100) { ok = false; return &quot;Volumen entre 0 y 100&quot;; }
+        Application::GetInstance().Schedule([this, v]() { SetVolume(v); });
+        return &quot;Volumen &quot; + std::to_string(v);
+    }
+    if (cmd == &quot;brightness&quot;) {
+        int v = GetInt(json, &quot;value&quot;, -1);
+        if (v &lt; 5 || v &gt; 100) { ok = false; return &quot;Brillo entre 5 y 100&quot;; }
+        Application::GetInstance().Schedule([v]() {
+            if (auto* light = Board::GetInstance().GetBacklight()) light-&gt;SetBrightness(v, true);
+        });
+        return &quot;Brillo &quot; + std::to_string(v);
+    }
+    if (cmd == &quot;say&quot;) {
+        if (text.empty()) { ok = false; return &quot;Falta el texto&quot;; }
+        std::lock_guard&lt;std::mutex&gt; lock(mutex_);
+        if (pending_.size() &lt; 5) pending_.push_back(text.substr(0, 200));
+        return &quot;Mensaje enviado a la pantalla&quot;;
+    }
+
+    std::lock_guard&lt;std::mutex&gt; lock(mutex_);
+    if (cmd == &quot;add_alarm&quot;) {
+        Item i;
+        i.type = geko::kAlarm;
+        i.hour = GetInt(json, &quot;hour&quot;, -1);
+        i.minute = GetInt(json, &quot;minute&quot;, -1);
+        i.days = GetInt(json, &quot;days&quot;, 127);
+        i.text = text.empty() ? &quot;Alarma&quot; : text;
+        if (i.hour &lt; 0 || i.hour &gt; 23 || i.minute &lt; 0 || i.minute &gt; 59 || i.days &lt; 0 || i.days &gt; 127) {
+            ok = false;
+            return &quot;Hora no válida&quot;;
+        }
+        return AddItemLocked(i, ok);
+    }
+    if (cmd == &quot;add_reminder&quot;) {
+        Item i;
+        i.type = geko::kReminder;
+        i.text = text.empty() ? &quot;Recordatorio&quot; : text;
+        struct tm local;
+        localtime_r(&amp;now, &amp;local);
+        if (!TimeIsValid(local)) { ok = false; return &quot;Todavía no tengo la hora&quot;; }
+        int minutes = GetInt(json, &quot;minutes&quot;, 0);
+        if (minutes &gt; 0 &amp;&amp; minutes &lt;= 525600) i.at = now + minutes * 60LL;
+        else i.at = geko::ParseLocalDateTime(GetStr(json, &quot;when&quot;));
+        if (i.at &lt;= now) { ok = false; return &quot;La fecha debe ser futura (AAAA-MM-DD HH:MM)&quot;; }
+        return AddItemLocked(i, ok);
+    }
+    if (cmd == &quot;delete&quot;) {
+        int id = GetInt(json, &quot;id&quot;, 0);
+        if (std::erase_if(items_, [id](const Item&amp; i) { return i.id == id; }) == 0) {
+            ok = false;
+            return &quot;No existe ese número&quot;;
+        }
+        SaveLocked();
+        return &quot;Borrado&quot;;
+    }
+    if (cmd == &quot;country&quot;) {
+        std::string code = GetStr(json, &quot;code&quot;);
+        if (!geko::FindCountry(code)) { ok = false; return &quot;País no disponible&quot;; }
+        country_ = code;
+        ApplyCountry(country_);
+        Settings s(&quot;geko&quot;, true);
+        s.SetString(&quot;country&quot;, country_);
+        return &quot;Hora actual: &quot; + LocalNow(&quot;%H:%M&quot;);
+    }
+    if (cmd == &quot;water&quot;) {
+        int m = GetInt(json, &quot;minutes&quot;, 0);
+        if (m != 0 &amp;&amp; (m &lt; 15 || m &gt; 240)) { ok = false; return &quot;Entre 15 y 240 minutos, o 0&quot;; }
+        water_minutes_ = m;
+        next_water_ = 0;
+        Settings s(&quot;geko&quot;, true);
+        s.SetInt(&quot;water&quot;, m);
+        return m ? &quot;Te recordaré tomar agua&quot; : &quot;Recordatorio de agua apagado&quot;;
+    }
+    if (cmd == &quot;pomodoro&quot;) {
+        bool on = cJSON_IsTrue(cJSON_GetObjectItem(json, &quot;on&quot;));
+        pomodoro_phase_ = on ? 1 : 0;
+        pomodoro_end_ = now + 25 * 60;
+        return on ? &quot;Pomodoro iniciado: 25 minutos de concentración&quot; : &quot;Pomodoro detenido&quot;;
+    }
+    if (cmd == &quot;options&quot;) {
+        Settings s(&quot;geko&quot;, true);
+        const cJSON* wake = cJSON_GetObjectItem(json, &quot;only_wake&quot;);
+        if (cJSON_IsBool(wake)) s.SetBool(&quot;only_wake&quot;, cJSON_IsTrue(wake));
+        const cJSON* night = cJSON_GetObjectItem(json, &quot;night&quot;);
+        if (cJSON_IsBool(night)) {
+            night_dim_ = cJSON_IsTrue(night);
+            s.SetBool(&quot;night&quot;, night_dim_);
+        }
+        return &quot;Opciones guardadas&quot;;
+    }
+    ok = false;
+    return &quot;Orden desconocida&quot;;
+}
+
+std::string GekoCore::StateJson() {
+    auto&amp; board = Board::GetInstance();
+    cJSON* root = cJSON_CreateObject();
+    std::lock_guard&lt;std::mutex&gt; lock(mutex_);
+    cJSON_AddStringToObject(root, &quot;time&quot;, LocalNow(&quot;%H:%M:%S&quot;).c_str());
+    cJSON_AddStringToObject(root, &quot;date&quot;, LocalNow(&quot;%Y-%m-%d&quot;).c_str());
+    cJSON_AddStringToObject(root, &quot;country&quot;, country_.c_str());
+    cJSON_AddNumberToObject(root, &quot;volume&quot;, board.GetAudioCodec()-&gt;output_volume());
+    auto* light = board.GetBacklight();
+    cJSON_AddNumberToObject(root, &quot;brightness&quot;, light ? light-&gt;brightness() : 100);
+    cJSON_AddNumberToObject(root, &quot;water&quot;, water_minutes_);
+    cJSON_AddNumberToObject(root, &quot;pomodoro&quot;, pomodoro_phase_);
+    cJSON_AddBoolToObject(root, &quot;night&quot;, night_dim_);
+    Settings s(&quot;geko&quot;);
+    cJSON_AddBoolToObject(root, &quot;only_wake&quot;, s.GetBool(&quot;only_wake&quot;, true));
+
+    cJSON* countries = cJSON_AddArrayToObject(root, &quot;countries&quot;);
+    for (const auto&amp; c : geko::kCountries) {
+        cJSON* o = cJSON_CreateObject();
+        cJSON_AddStringToObject(o, &quot;code&quot;, c.code);
+        cJSON_AddStringToObject(o, &quot;name&quot;, c.name);
+        cJSON_AddItemToArray(countries, o);
+    }
+    cJSON* items = cJSON_AddArrayToObject(root, &quot;items&quot;);
+    for (const auto&amp; i : items_) cJSON_AddItemToArray(items, ItemToJson(i));
+    cJSON* chat = cJSON_AddArrayToObject(root, &quot;chat&quot;);
+    for (const auto&amp; line : chat_) {
+        cJSON* o = cJSON_CreateObject();
+        cJSON_AddStringToObject(o, &quot;role&quot;, line.first.c_str());
+        cJSON_AddStringToObject(o, &quot;text&quot;, line.second.c_str());
+        cJSON_AddItemToArray(chat, o);
+    }
+    cJSON* events = cJSON_AddArrayToObject(root, &quot;events&quot;);
+    for (const auto&amp; e : events_) {
+        cJSON* o = cJSON_CreateObject();
+        cJSON_AddNumberToObject(o, &quot;seq&quot;, e.first);
+        cJSON_AddStringToObject(o, &quot;text&quot;, e.second.c_str());
+        cJSON_AddItemToArray(events, o);
+    }
+    return Dump(root);
+}
+
+void GekoCore::AddChat(const char* role, const char* text) {
+    if (role == nullptr || text == nullptr || text[0] == &#x27;\0&#x27; || strcmp(role, &quot;system&quot;) == 0) return;
+    std::lock_guard&lt;std::mutex&gt; lock(mutex_);
+    chat_.emplace_back(role, text);
+    while (chat_.size() &gt; kMaxChat) chat_.pop_front();
+}
+
+void GekoCore::SetVolume(int volume) {
+    auto* codec = Board::GetInstance().GetAudioCodec();
+    codec-&gt;SetOutputVolume(volume);
+    std::string msg = std::string(Lang::Strings::VOLUME) + std::to_string(volume) + &quot;%&quot;;
+    if (volume == 100) msg += &quot; MAX&quot;;
+    if (volume == 0) msg += &quot; MIN&quot;;
+    display_-&gt;ShowNotification(msg, 2000);
+    ShowVolumeBar(volume);
+}
+
+void GekoCore::ChangeVolume(int delta) {
+    int current = Board::GetInstance().GetAudioCodec()-&gt;output_volume();
+    SetVolume(geko::StepVolume(current, delta));
+}
+
+void GekoCore::ShowVolumeBar(int volume) {
+    if (bar_timer_ == nullptr) {
+        esp_timer_create_args_t args = {};
+        args.callback = [](void*) {
+            Application::GetInstance().Schedule([]() {
+                auto&amp; core = GekoCore::Get();
+                DisplayLockGuard lock(core.display_);
+                if (core.bar_) lv_obj_add_flag(static_cast&lt;lv_obj_t*&gt;(core.bar_), LV_OBJ_FLAG_HIDDEN);
+            });
+        };
+        args.name = &quot;geko_bar&quot;;
+        ESP_ERROR_CHECK(esp_timer_create(&amp;args, &amp;bar_timer_));
+    }
+    {
+        DisplayLockGuard lock(display_);
+        if (bar_ == nullptr) {
+            lv_obj_t* bar = lv_bar_create(lv_layer_top());
+            lv_obj_set_size(bar, lv_pct(80), 18);
+            lv_obj_align(bar, LV_ALIGN_BOTTOM_MID, 0, -14);
+            lv_bar_set_range(bar, 0, 100);
+            lv_obj_set_style_bg_color(bar, lv_color_hex(0x223322), LV_PART_MAIN);
+            lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, LV_PART_MAIN);
+            lv_obj_set_style_bg_color(bar, lv_color_hex(0xA6FF3D), LV_PART_INDICATOR);
+            lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, LV_PART_INDICATOR);
+            bar_ = bar;
+        }
+        lv_obj_t* bar = static_cast&lt;lv_obj_t*&gt;(bar_);
+        lv_bar_set_value(bar, volume, LV_ANIM_OFF);
+        lv_obj_remove_flag(bar, LV_OBJ_FLAG_HIDDEN);
+    }
+    esp_timer_stop(bar_timer_);
+    ESP_ERROR_CHECK(esp_timer_start_once(bar_timer_, 2000000));
+}
+
+void GekoCore::Ring(const std::string&amp; text) {
+    ringing_text_ = text;
+    ring_seconds_ = 60;
+}
+
+bool GekoCore::StopRinging() {
+    if (ring_seconds_ &lt;= 0) return false;
+    ring_seconds_ = 0;
+    display_-&gt;SetChatMessage(&quot;system&quot;, &quot;&quot;);
+    display_-&gt;SetEmotion(&quot;happy&quot;);
+    return true;
+}
+
+// Se ejecuta cada segundo en la tarea principal
+void GekoCore::Tick() {
+    auto&amp; app = Application::GetInstance();
+    const bool idle = app.GetDeviceState() == kDeviceStateIdle;
+    const time_t now = time(nullptr);
+    struct tm local;
+    localtime_r(&amp;now, &amp;local);
+
+    std::string message;
+    {
+        std::lock_guard&lt;std::mutex&gt; lock(mutex_);
+        if (TimeIsValid(local)) {
+            bool changed = false;
+            for (auto&amp; i : items_) {
+                if (!geko::CheckDue(i, now, local)) continue;
+                changed |= !i.enabled;
+                pending_.push_back(&quot;!&quot; + i.text);
+            }
+            if (changed) SaveLocked();
+
+            if (pomodoro_phase_ != 0 &amp;&amp; now &gt;= pomodoro_end_) {
+                pomodoro_phase_ = pomodoro_phase_ == 1 ? 2 : 1;
+                pomodoro_end_ = now + (pomodoro_phase_ == 1 ? 25 : 5) * 60;
+                pending_.push_back(pomodoro_phase_ == 2 ? &quot;!Pomodoro: descansa 5 minutos&quot;
+                                                        : &quot;!Pomodoro: a concentrarse 25 minutos&quot;);
+            }
+            if (water_minutes_ &gt; 0 &amp;&amp; local.tm_hour &gt;= 8 &amp;&amp; local.tm_hour &lt; 22) {
+                if (next_water_ == 0) next_water_ = now + water_minutes_ * 60;
+                if (now &gt;= next_water_) {
+                    next_water_ = now + water_minutes_ * 60;
+                    pending_.push_back(&quot;!Hora de tomar agua&quot;);
+                }
+            }
+        }
+        // Los avisos esperan a que no haya conversación en curso
+        if (idle &amp;&amp; ring_seconds_ &lt;= 0 &amp;&amp; !pending_.empty()) {
+            message = pending_.front();
+            pending_.pop_front();
+            if (message[0] == &#x27;!&#x27;) {
+                events_.emplace_back(++event_seq_, message.substr(1));
+                if (events_.size() &gt; 10) events_.erase(events_.begin());
+            }
+        }
+    }
+
+    if (!message.empty()) {
+        if (message[0] == &#x27;!&#x27;) {
+            Ring(message.substr(1));
+        } else {
+            display_-&gt;SetEmotion(&quot;happy&quot;);
+            display_-&gt;SetChatMessage(&quot;system&quot;, message.c_str());
+            app.PlaySound(Lang::Sounds::OGG_POPUP);
+            idle_seconds_ = 0;
+        }
+    }
+
+    if (ring_seconds_ &gt; 0) {
+        if (!idle) {
+            ring_seconds_ = 0;  // al hablarle a Geko se apaga la alarma
+        } else {
+            if (ring_seconds_ % 3 == 0) {
+                display_-&gt;SetEmotion(ring_seconds_ % 6 == 0 ? &quot;surprised&quot; : &quot;happy&quot;);
+                display_-&gt;SetChatMessage(&quot;system&quot;, ringing_text_.c_str());
+                app.PlaySound(Lang::Sounds::OGG_VIBRATION);
+            }
+            if (--ring_seconds_ == 0) display_-&gt;SetChatMessage(&quot;system&quot;, &quot;&quot;);
+        }
+        return;
+    }
+
+    if (idle &amp;&amp; TimeIsValid(local)) Companion(now, local);
+    else idle_seconds_ = 0;
+}
+
+// Geko &quot;vivo&quot;: cambia de expresión mientras te acompaña
+void GekoCore::Companion(time_t now, const struct tm&amp; local) {
+    const bool night = local.tm_hour &gt;= 22 || local.tm_hour &lt; 6;
+    if (auto* light = Board::GetInstance().GetBacklight()) {
+        if (night_dim_ &amp;&amp; night &amp;&amp; !dimmed_) {
+            light-&gt;SetBrightness(15);
+            dimmed_ = true;
+        } else if ((!night || !night_dim_) &amp;&amp; dimmed_) {
+            light-&gt;RestoreBrightness();
+            dimmed_ = false;
+        }
+    }
+    idle_seconds_++;
+    if (night) {
+        if (idle_seconds_ % 60 == 30) display_-&gt;SetEmotion(&quot;sleepy&quot;);
+        return;
+    }
+    if (idle_seconds_ % 45 == 0) {
+        static const char* const faces[] = {&quot;happy&quot;, &quot;winking&quot;, &quot;relaxed&quot;, &quot;thinking&quot;, &quot;cool&quot;, &quot;silly&quot;};
+        display_-&gt;SetEmotion(faces[esp_random() % 6]);
+    } else if (idle_seconds_ % 45 == 8) {
+        display_-&gt;SetEmotion(&quot;neutral&quot;);
+    }
+    if (idle_seconds_ % 900 == 0 &amp;&amp; strncmp(Lang::CODE, &quot;es&quot;, 2) == 0) {
+        static const char* const lines[] = {
+            &quot;Aquí estoy por si quieres charlar&quot;, &quot;Estira la espalda un momento&quot;,
+            &quot;Lo estás haciendo bien&quot;, &quot;Di «Geko» y cuéntame tu día&quot;};
+        display_-&gt;SetChatMessage(&quot;system&quot;, lines[esp_random() % 4]);
+    }
+}
+
+void GekoCore::RegisterTools() {
+    auto&amp; mcp = McpServer::GetInstance();
+    auto run = [this](cJSON* json) -&gt; ToolResult {
+        bool ok = false;
+        std::string result = Command(json, ok);
+        cJSON_Delete(json);
+        if (!ok) return std::unexpected(result);
+        return ReturnValue(result);
+    };
+    auto make = [](const char* cmd) {
+        cJSON* json = cJSON_CreateObject();
+        cJSON_AddStringToObject(json, &quot;cmd&quot;, cmd);
+        return json;
+    };
+
+    mcp.AddTool(&quot;self.geko.set_alarm&quot;,
+                &quot;Create an alarm in 24h format. days is a bit mask: Sunday=1, Monday=2, Tuesday=4, &quot;
+                &quot;Wednesday=8, Thursday=16, Friday=32, Saturday=64; 127=every day, 62=Monday to &quot;
+                &quot;Friday, 0=only once.&quot;,
+                PropertyList({Property(&quot;hour&quot;, kPropertyTypeInteger, 0, 23),
+                              Property(&quot;minute&quot;, kPropertyTypeInteger, 0, 59),
+                              Property(&quot;days&quot;, kPropertyTypeInteger, 0, 0, 127),
+                              Property(&quot;text&quot;, kPropertyTypeString, std::string(&quot;Alarma&quot;))}),
+                [run, make](const PropertyList&amp; p) -&gt; ToolResult {
+                    cJSON* j = make(&quot;add_alarm&quot;);
+                    cJSON_AddNumberToObject(j, &quot;hour&quot;, p[&quot;hour&quot;].value&lt;int&gt;());
+                    cJSON_AddNumberToObject(j, &quot;minute&quot;, p[&quot;minute&quot;].value&lt;int&gt;());
+                    cJSON_AddNumberToObject(j, &quot;days&quot;, p[&quot;days&quot;].value&lt;int&gt;());
+                    cJSON_AddStringToObject(j, &quot;text&quot;, p[&quot;text&quot;].value&lt;std::string&gt;().c_str());
+                    return run(j);
+                });
+
+    mcp.AddTool(&quot;self.geko.set_reminder&quot;,
+                &quot;Create a reminder or timer. Use minutes (from now), or set minutes=0 and give when &quot;
+                &quot;as &#x27;YYYY-MM-DD HH:MM&#x27; local time.&quot;,
+                PropertyList({Property(&quot;text&quot;, kPropertyTypeString),
+                              Property(&quot;minutes&quot;, kPropertyTypeInteger, 0, 0, 525600),
+                              Property(&quot;when&quot;, kPropertyTypeString, std::string(&quot;&quot;))}),
+                [run, make](const PropertyList&amp; p) -&gt; ToolResult {
+                    cJSON* j = make(&quot;add_reminder&quot;);
+                    cJSON_AddStringToObject(j, &quot;text&quot;, p[&quot;text&quot;].value&lt;std::string&gt;().c_str());
+                    cJSON_AddNumberToObject(j, &quot;minutes&quot;, p[&quot;minutes&quot;].value&lt;int&gt;());
+                    cJSON_AddStringToObject(j, &quot;when&quot;, p[&quot;when&quot;].value&lt;std::string&gt;().c_str());
+                    return run(j);
+                });
+
+    mcp.AddTool(&quot;self.geko.get_status&quot;,
+                &quot;Get the user&#x27;s local date and time, alarms, reminders and settings.&quot;,
+                PropertyList(), [this](const PropertyList&amp;) -&gt; ToolResult {
+                    cJSON* state = cJSON_Parse(StateJson().c_str());
+                    cJSON_DeleteItemFromObject(state, &quot;countries&quot;);
+                    cJSON_DeleteItemFromObject(state, &quot;chat&quot;);
+                    cJSON_DeleteItemFromObject(state, &quot;events&quot;);
+                    return ReturnValue(Dump(state));
+                });
+
+    mcp.AddTool(&quot;self.geko.delete_item&quot;, &quot;Delete an alarm or reminder by its id.&quot;,
+                PropertyList({Property(&quot;id&quot;, kPropertyTypeInteger)}),
+                [run, make](const PropertyList&amp; p) -&gt; ToolResult {
+                    cJSON* j = make(&quot;delete&quot;);
+                    cJSON_AddNumberToObject(j, &quot;id&quot;, p[&quot;id&quot;].value&lt;int&gt;());
+                    return run(j);
+                });
+
+    mcp.AddTool(&quot;self.geko.stop_alarm&quot;, &quot;Stop the alarm that is ringing.&quot;, PropertyList(),
+                [run, make](const PropertyList&amp;) -&gt; ToolResult { return run(make(&quot;stop&quot;)); });
+
+    mcp.AddTool(&quot;self.geko.pomodoro&quot;, &quot;Start or stop the 25/5 pomodoro focus timer.&quot;,
+                PropertyList({Property(&quot;on&quot;, kPropertyTypeBoolean)}),
+                [run, make](const PropertyList&amp; p) -&gt; ToolResult {
+                    cJSON* j = make(&quot;pomodoro&quot;);
+                    cJSON_AddBoolToObject(j, &quot;on&quot;, p[&quot;on&quot;].value&lt;bool&gt;());
+                    return run(j);
+                });
+
+    mcp.AddTool(&quot;self.geko.water_reminder&quot;,
+                &quot;Remind the user to drink water every N minutes (15-240). 0 turns it off.&quot;,
+                PropertyList({Property(&quot;minutes&quot;, kPropertyTypeInteger, 0, 240)}),
+                [run, make](const PropertyList&amp; p) -&gt; ToolResult {
+                    cJSON* j = make(&quot;water&quot;);
+                    cJSON_AddNumberToObject(j, &quot;minutes&quot;, p[&quot;minutes&quot;].value&lt;int&gt;());
+                    return run(j);
+                });
+
+    mcp.AddTool(&quot;self.geko.set_country&quot;,
+                &quot;Change the clock time zone by country code: CO, PE, EC, PA, MX, GT, CR, VE, BO, DO, &quot;
+                &quot;CL, AR, UY, PY, BR, US-E, US-P, ES, PT, GB, JP.&quot;,
+                PropertyList({Property(&quot;code&quot;, kPropertyTypeString)}),
+                [run, make](const PropertyList&amp; p) -&gt; ToolResult {
+                    cJSON* j = make(&quot;country&quot;);
+                    cJSON_AddStringToObject(j, &quot;code&quot;, p[&quot;code&quot;].value&lt;std::string&gt;().c_str());
+                    return run(j);
+                });
+}
+</pre><h2 id="f4">geko/geko_logic.h</h2><button onclick="c(this)">Copiar</button><pre>// Lógica pura de Geko (sin dependencias del ESP32, se puede probar en el PC)
+#pragma once
+#include &lt;cstdint&gt;
+#include &lt;cstdio&gt;
+#include &lt;ctime&gt;
+#include &lt;string&gt;
+
+namespace geko {
+
+enum ItemType { kAlarm = 0, kReminder = 1 };
+
+struct Item {
+    int id = 0;
+    int type = kAlarm;
+    int hour = 0;
+    int minute = 0;
+    int days = 127;          // bit0 = domingo ... bit6 = sábado. 0 = una sola vez
+    int64_t at = 0;          // recordatorio: instante UTC
+    bool enabled = true;
+    int64_t last_minute = 0; // evita que una alarma suene dos veces en el mismo minuto
+    std::string text;
+};
+
+// Devuelve true si debe sonar ahora. Modifica el elemento (lo marca o desactiva).
+inline bool CheckDue(Item&amp; item, time_t now, const struct tm&amp; local) {
+    if (!item.enabled) return false;
+    if (item.type == kReminder) {
+        if (now &lt; item.at) return false;
+        item.enabled = false;
+        return true;
+    }
+    if (local.tm_hour != item.hour || local.tm_min != item.minute) return false;
+    if (item.days != 0 &amp;&amp; !(item.days &amp; (1 &lt;&lt; local.tm_wday))) return false;
+    int64_t minute = now / 60;
+    if (item.last_minute == minute) return false;
+    item.last_minute = minute;
+    if (item.days == 0) item.enabled = false;
+    return true;
+}
+
+// &quot;2026-12-24 18:30&quot; (hora local según TZ) -&gt; instante UTC. 0 si no es válido.
+inline int64_t ParseLocalDateTime(const std::string&amp; s) {
+    int y, mo, d, h, mi;
+    char sep;
+    if (sscanf(s.c_str(), &quot;%d-%d-%d%c%d:%d&quot;, &amp;y, &amp;mo, &amp;d, &amp;sep, &amp;h, &amp;mi) != 6) return 0;
+    if (y &lt; 2025 || y &gt; 2099 || mo &lt; 1 || mo &gt; 12 || d &lt; 1 || d &gt; 31 ||
+        h &lt; 0 || h &gt; 23 || mi &lt; 0 || mi &gt; 59) return 0;
+    struct tm t = {};
+    t.tm_year = y - 1900;
+    t.tm_mon = mo - 1;
+    t.tm_mday = d;
+    t.tm_hour = h;
+    t.tm_min = mi;
+    t.tm_isdst = -1;
+    time_t r = mktime(&amp;t);
+    if (r == (time_t)-1 || t.tm_mday != d) return 0;  // p. ej. 31 de febrero
+    return r;
+}
+
+inline int StepVolume(int current, int delta) {
+    int v = current + delta;
+    return v &lt; 0 ? 0 : (v &gt; 100 ? 100 : v);
+}
+
+struct Country { const char* code; const char* name; const char* tz; };
+
+inline const Country kCountries[] = {
+    {&quot;CO&quot;, &quot;Colombia&quot;, &quot;&lt;-05&gt;5&quot;},
+    {&quot;PE&quot;, &quot;Perú&quot;, &quot;&lt;-05&gt;5&quot;},
+    {&quot;EC&quot;, &quot;Ecuador&quot;, &quot;&lt;-05&gt;5&quot;},
+    {&quot;PA&quot;, &quot;Panamá&quot;, &quot;&lt;-05&gt;5&quot;},
+    {&quot;MX&quot;, &quot;México (centro)&quot;, &quot;CST6&quot;},
+    {&quot;GT&quot;, &quot;Guatemala&quot;, &quot;CST6&quot;},
+    {&quot;CR&quot;, &quot;Costa Rica&quot;, &quot;CST6&quot;},
+    {&quot;VE&quot;, &quot;Venezuela&quot;, &quot;&lt;-04&gt;4&quot;},
+    {&quot;BO&quot;, &quot;Bolivia&quot;, &quot;&lt;-04&gt;4&quot;},
+    {&quot;DO&quot;, &quot;Rep. Dominicana&quot;, &quot;&lt;-04&gt;4&quot;},
+    {&quot;CL&quot;, &quot;Chile (continental)&quot;, &quot;&lt;-04&gt;4&lt;-03&gt;,M9.1.6/24,M4.1.6/24&quot;},
+    {&quot;AR&quot;, &quot;Argentina&quot;, &quot;&lt;-03&gt;3&quot;},
+    {&quot;UY&quot;, &quot;Uruguay&quot;, &quot;&lt;-03&gt;3&quot;},
+    {&quot;PY&quot;, &quot;Paraguay&quot;, &quot;&lt;-03&gt;3&quot;},
+    {&quot;BR&quot;, &quot;Brasil (Brasilia)&quot;, &quot;&lt;-03&gt;3&quot;},
+    {&quot;US-E&quot;, &quot;EE. UU. (Este)&quot;, &quot;EST5EDT,M3.2.0,M11.1.0&quot;},
+    {&quot;US-P&quot;, &quot;EE. UU. (Pacífico)&quot;, &quot;PST8PDT,M3.2.0,M11.1.0&quot;},
+    {&quot;ES&quot;, &quot;España (península)&quot;, &quot;CET-1CEST,M3.5.0,M10.5.0/3&quot;},
+    {&quot;PT&quot;, &quot;Portugal&quot;, &quot;WET0WEST,M3.5.0/1,M10.5.0&quot;},
+    {&quot;GB&quot;, &quot;Reino Unido&quot;, &quot;GMT0BST,M3.5.0/1,M10.5.0&quot;},
+    {&quot;JP&quot;, &quot;Japón&quot;, &quot;JST-9&quot;},
+};
+
+inline const Country* FindCountry(const std::string&amp; code) {
+    for (const auto&amp; c : kCountries)
+        if (code == c.code) return &amp;c;
+    return nullptr;
+}
+
+}  // namespace geko
+</pre><h2 id="f5">geko/geko_web.cc</h2><button onclick="c(this)">Copiar</button><pre>// Página de control de Geko, servida por la propia ESP32 en la red local
+#include &lt;cstring&gt;
+#include &lt;string&gt;
+
+#include &lt;cJSON.h&gt;
+#include &lt;esp_http_server.h&gt;
+#include &lt;esp_log.h&gt;
+#include &lt;freertos/FreeRTOS.h&gt;
+#include &lt;freertos/task.h&gt;
+
+#include &quot;geko_core.h&quot;
+#include &quot;geko_page.h&quot;
+
+#define TAG &quot;GekoWeb&quot;
+
+namespace {
+
+httpd_handle_t server = nullptr;
+
+bool Authorized(httpd_req_t* req) {
+    char pin[16] = {};
+    if (httpd_req_get_hdr_value_str(req, &quot;X-Pin&quot;, pin, sizeof(pin)) == ESP_OK &amp;&amp;
+        GekoCore::Get().pin() == pin) {
+        return true;
+    }
+    vTaskDelay(pdMS_TO_TICKS(500));  // frena los intentos de adivinar el PIN
+    httpd_resp_set_status(req, &quot;401 Unauthorized&quot;);
+    httpd_resp_sendstr(req, &quot;{\&quot;ok\&quot;:false,\&quot;message\&quot;:\&quot;PIN incorrecto\&quot;}&quot;);
+    return false;
+}
+
+esp_err_t Index(httpd_req_t* req) {
+    httpd_resp_set_type(req, &quot;text/html; charset=utf-8&quot;);
+    return httpd_resp_send(req, kGekoPage, HTTPD_RESP_USE_STRLEN);
+}
+
+esp_err_t State(httpd_req_t* req) {
+    httpd_resp_set_type(req, &quot;application/json&quot;);
+    if (!Authorized(req)) return ESP_OK;
+    std::string body = GekoCore::Get().StateJson();
+    return httpd_resp_send(req, body.c_str(), body.size());
+}
+
+esp_err_t Command(httpd_req_t* req) {
+    httpd_resp_set_type(req, &quot;application/json&quot;);
+    if (!Authorized(req)) return ESP_OK;
+    if (req-&gt;content_len == 0 || req-&gt;content_len &gt; 1024) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, &quot;tamano no valido&quot;);
+    }
+    std::string body(req-&gt;content_len, &#x27;\0&#x27;);
+    size_t got = 0;
+    while (got &lt; body.size()) {
+        int n = httpd_req_recv(req, body.data() + got, body.size() - got);
+        if (n &lt;= 0) return ESP_FAIL;
+        got += n;
+    }
+    cJSON* json = cJSON_Parse(body.c_str());
+    if (json == nullptr) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, &quot;JSON no valido&quot;);
+    bool ok = false;
+    std::string message = GekoCore::Get().Command(json, ok);
+    cJSON_Delete(json);
+
+    cJSON* out = cJSON_CreateObject();
+    cJSON_AddBoolToObject(out, &quot;ok&quot;, ok);
+    cJSON_AddStringToObject(out, &quot;message&quot;, message.c_str());
+    char* raw = cJSON_PrintUnformatted(out);
+    esp_err_t err = httpd_resp_sendstr(req, raw ? raw : &quot;{}&quot;);
+    cJSON_free(raw);
+    cJSON_Delete(out);
+    return err;
+}
+
+void Register(const char* uri, httpd_method_t method, esp_err_t (*handler)(httpd_req_t*)) {
+    httpd_uri_t route = {};
+    route.uri = uri;
+    route.method = method;
+    route.handler = handler;
+    httpd_register_uri_handler(server, &amp;route);
+}
+
+}  // namespace
+
+void GekoWebStart() {
+    if (server != nullptr) return;
+    httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    config.stack_size = 8192;
+    config.max_open_sockets = 3;
+    config.lru_purge_enable = true;
+    if (httpd_start(&amp;server, &amp;config) != ESP_OK) {
+        ESP_LOGE(TAG, &quot;No se pudo iniciar la página web&quot;);
+        server = nullptr;
+        return;
+    }
+    Register(&quot;/&quot;, HTTP_GET, Index);
+    Register(&quot;/api/state&quot;, HTTP_GET, State);
+    Register(&quot;/api/cmd&quot;, HTTP_POST, Command);
+}
+
+void GekoWebStop() {
+    if (server != nullptr) {
+        httpd_stop(server);
+        server = nullptr;
+    }
+}
+</pre><h2 id="f6">geko/geko_page.h</h2><button onclick="c(this)">Copiar</button><pre>#pragma once
+
+static const char kGekoPage[] = R&quot;HTML(&lt;!doctype html&gt;
+&lt;html lang=&quot;es&quot;&gt;&lt;head&gt;&lt;meta charset=&quot;utf-8&quot;&gt;
+&lt;meta name=&quot;viewport&quot; content=&quot;width=device-width,initial-scale=1&quot;&gt;&lt;title&gt;Geko IA&lt;/title&gt;
+&lt;style&gt;
+body{margin:0;background:#0d0f12;color:#eef;font:15px system-ui,sans-serif;padding:16px;max-width:560px;margin:auto}
+h1{color:#a6ff3d;margin:4px 0}h2{font-size:15px;color:#a6ff3d;margin:0 0 8px}
+section{background:#16191e;border:1px solid #2a2f37;border-radius:12px;padding:14px;margin:12px 0}
+input,select,button{font:inherit;background:#0d0f12;color:#eef;border:1px solid #333a44;border-radius:8px;padding:8px;margin:3px 0}
+button{background:#a6ff3d;color:#111;border:0;font-weight:600;cursor:pointer}
+#clock{font-size:46px;font-weight:700}#chat{max-height:260px;overflow:auto}
+.u,.a{padding:7px 10px;border-radius:10px;margin:5px 0}.u{background:#24313f;margin-left:40px}.a{background:#1f2b17;margin-right:40px}
+li{margin:6px 0}small{color:#99a}label{display:inline-block;margin-right:6px}
+&lt;/style&gt;&lt;/head&gt;&lt;body&gt;
+&lt;h1&gt;Geko IA&lt;/h1&gt;&lt;div id=&quot;msg&quot;&gt;&lt;small&gt;Escribe el PIN que aparece en la pantalla de Geko&lt;/small&gt;&lt;/div&gt;
+&lt;div id=&quot;login&quot;&gt;&lt;input id=&quot;pin&quot; inputmode=&quot;numeric&quot; maxlength=&quot;6&quot; placeholder=&quot;PIN&quot;&gt;&lt;button onclick=&quot;login()&quot;&gt;Entrar&lt;/button&gt;&lt;/div&gt;
+&lt;div id=&quot;app&quot; hidden&gt;
+&lt;section&gt;&lt;div id=&quot;clock&quot;&gt;--:--&lt;/div&gt;&lt;div id=&quot;date&quot;&gt;&lt;/div&gt;
+País: &lt;select id=&quot;country&quot; onchange=&quot;cmd({cmd:&#x27;country&#x27;,code:this.value})&quot;&gt;&lt;/select&gt;&lt;/section&gt;
+&lt;section&gt;&lt;h2&gt;Conversación&lt;/h2&gt;&lt;div id=&quot;chat&quot;&gt;&lt;/div&gt;&lt;/section&gt;
+&lt;section&gt;&lt;h2&gt;Volumen y brillo&lt;/h2&gt;
+Volumen &lt;input type=&quot;range&quot; id=&quot;volume&quot; min=&quot;0&quot; max=&quot;100&quot; step=&quot;5&quot; onchange=&quot;cmd({cmd:&#x27;volume&#x27;,value:+this.value})&quot;&gt;&lt;br&gt;
+Brillo &lt;input type=&quot;range&quot; id=&quot;brightness&quot; min=&quot;5&quot; max=&quot;100&quot; step=&quot;5&quot; onchange=&quot;cmd({cmd:&#x27;brightness&#x27;,value:+this.value})&quot;&gt;&lt;/section&gt;
+&lt;section&gt;&lt;h2&gt;Nueva alarma&lt;/h2&gt;&lt;input type=&quot;time&quot; id=&quot;atime&quot;&gt; &lt;input id=&quot;atext&quot; maxlength=&quot;60&quot; placeholder=&quot;Nombre&quot;&gt;&lt;br&gt;
+&lt;select id=&quot;adays&quot;&gt;&lt;option value=&quot;127&quot;&gt;Todos los días&lt;/option&gt;&lt;option value=&quot;62&quot;&gt;Lunes a viernes&lt;/option&gt;&lt;option value=&quot;65&quot;&gt;Fin de semana&lt;/option&gt;&lt;option value=&quot;0&quot;&gt;Una sola vez&lt;/option&gt;&lt;/select&gt;
+&lt;button onclick=&quot;alarm()&quot;&gt;Guardar&lt;/button&gt;&lt;/section&gt;
+&lt;section&gt;&lt;h2&gt;Nuevo recordatorio&lt;/h2&gt;&lt;input type=&quot;datetime-local&quot; id=&quot;rwhen&quot;&gt; &lt;input id=&quot;rtext&quot; maxlength=&quot;60&quot; placeholder=&quot;¿Qué te recuerdo?&quot;&gt;&lt;button onclick=&quot;cmd({cmd:&#x27;add_reminder&#x27;,when:v(&#x27;rwhen&#x27;),text:v(&#x27;rtext&#x27;)})&quot;&gt;Guardar&lt;/button&gt;&lt;/section&gt;
+&lt;section&gt;&lt;h2&gt;Mis avisos&lt;/h2&gt;&lt;ul id=&quot;items&quot;&gt;&lt;/ul&gt;&lt;button onclick=&quot;cmd({cmd:&#x27;stop&#x27;})&quot;&gt;Apagar alarma&lt;/button&gt;&lt;/section&gt;
+&lt;section&gt;&lt;h2&gt;Bienestar y opciones&lt;/h2&gt;
+&lt;button onclick=&quot;cmd({cmd:&#x27;pomodoro&#x27;,on:true})&quot;&gt;Iniciar pomodoro&lt;/button&gt; &lt;button onclick=&quot;cmd({cmd:&#x27;pomodoro&#x27;,on:false})&quot;&gt;Parar&lt;/button&gt;&lt;br&gt;
+Agua: &lt;select id=&quot;water&quot; onchange=&quot;cmd({cmd:&#x27;water&#x27;,minutes:+this.value})&quot;&gt;&lt;option value=&quot;0&quot;&gt;Apagado&lt;/option&gt;&lt;option value=&quot;30&quot;&gt;Cada 30 min&lt;/option&gt;&lt;option value=&quot;60&quot;&gt;Cada hora&lt;/option&gt;&lt;option value=&quot;120&quot;&gt;Cada 2 horas&lt;/option&gt;&lt;/select&gt;&lt;br&gt;
+&lt;label&gt;&lt;input type=&quot;checkbox&quot; id=&quot;only_wake&quot; onchange=&quot;cmd({cmd:&#x27;options&#x27;,only_wake:this.checked})&quot;&gt; Pedir «Geko» antes de cada orden&lt;/label&gt;&lt;br&gt;
+&lt;label&gt;&lt;input type=&quot;checkbox&quot; id=&quot;night&quot; onchange=&quot;cmd({cmd:&#x27;options&#x27;,night:this.checked})&quot;&gt; Bajar brillo de noche&lt;/label&gt;&lt;/section&gt;
+&lt;section&gt;&lt;h2&gt;Mensaje a la pantalla&lt;/h2&gt;&lt;input id=&quot;say&quot; maxlength=&quot;100&quot;&gt;&lt;button onclick=&quot;cmd({cmd:&#x27;say&#x27;,text:v(&#x27;say&#x27;)})&quot;&gt;Enviar&lt;/button&gt;&lt;/section&gt;
+&lt;/div&gt;
+&lt;script&gt;
+const $=id=&gt;document.getElementById(id),v=id=&gt;$(id).value;let pin=&#x27;&#x27;,timer;
+try{pin=localStorage.getItem(&#x27;gekoPin&#x27;)||&#x27;&#x27;}catch(e){}
+function el(tag,text,cls){const e=document.createElement(tag);e.textContent=text;if(cls)e.className=cls;return e}
+async function load(){const r=await fetch(&#x27;/api/state&#x27;,{headers:{&#x27;X-Pin&#x27;:pin}});
+ if(!r.ok){clearInterval(timer);timer=0;$(&#x27;app&#x27;).hidden=true;$(&#x27;login&#x27;).hidden=false;if(pin)$(&#x27;msg&#x27;).textContent=&#x27;PIN incorrecto&#x27;;return}
+ const s=await r.json();$(&#x27;app&#x27;).hidden=false;$(&#x27;login&#x27;).hidden=true;
+ if(!timer){timer=setInterval(()=&gt;load().catch(()=&gt;{}),3000);try{localStorage.setItem(&#x27;gekoPin&#x27;,pin)}catch(e){}}
+ $(&#x27;clock&#x27;).textContent=s.time.slice(0,5);$(&#x27;date&#x27;).textContent=s.date;
+ if(!$(&#x27;country&#x27;).length)s.countries.forEach(c=&gt;$(&#x27;country&#x27;).add(new Option(c.name,c.code)));
+ for(const k of[&#x27;country&#x27;,&#x27;volume&#x27;,&#x27;brightness&#x27;,&#x27;water&#x27;])if(document.activeElement!==$(k))$(k).value=s[k];
+ $(&#x27;only_wake&#x27;).checked=s.only_wake;$(&#x27;night&#x27;).checked=s.night;
+ $(&#x27;chat&#x27;).replaceChildren(...s.chat.map(m=&gt;el(&#x27;div&#x27;,m.text,m.role===&#x27;user&#x27;?&#x27;u&#x27;:&#x27;a&#x27;)));
+ $(&#x27;items&#x27;).replaceChildren(...s.items.map(i=&gt;{const t=i.type?new Date(i.at*1000).toLocaleString(&#x27;es&#x27;,{hour12:false}):String(i.hour).padStart(2,&#x27;0&#x27;)+&#x27;:&#x27;+String(i.minute).padStart(2,&#x27;0&#x27;);
+  const li=el(&#x27;li&#x27;,(i.type?&#x27;Recordatorio &#x27;:&#x27;Alarma &#x27;)+t+&#x27; · &#x27;+i.text+(i.enabled?&#x27;&#x27;:&#x27; (hecha)&#x27;)+&#x27; &#x27;),b=el(&#x27;button&#x27;,&#x27;Borrar&#x27;);b.onclick=()=&gt;cmd({cmd:&#x27;delete&#x27;,id:i.id});li.append(b);return li}))}
+async function cmd(c){const r=await fetch(&#x27;/api/cmd&#x27;,{method:&#x27;POST&#x27;,headers:{&#x27;X-Pin&#x27;:pin},body:JSON.stringify(c)});
+ try{$(&#x27;msg&#x27;).textContent=(await r.json()).message}catch(e){$(&#x27;msg&#x27;).textContent=&#x27;Error&#x27;}load()}
+function alarm(){const t=v(&#x27;atime&#x27;);if(!t){$(&#x27;msg&#x27;).textContent=&#x27;Elige la hora&#x27;;return}
+ const[h,m]=t.split(&#x27;:&#x27;).map(Number);cmd({cmd:&#x27;add_alarm&#x27;,hour:h,minute:m,days:+v(&#x27;adays&#x27;),text:v(&#x27;atext&#x27;)})}
+function login(){pin=v(&#x27;pin&#x27;).trim();load()}
+if(pin)load();
+&lt;/script&gt;&lt;/body&gt;&lt;/html&gt;)HTML&quot;;
+</pre><h2 id="f7">geko/config.json</h2><button onclick="c(this)">Copiar</button><pre>{
+    &quot;type&quot;: &quot;geko&quot;,
+    &quot;target&quot;: &quot;esp32s3&quot;,
+    &quot;builds&quot;: [
+        { &quot;name&quot;: &quot;geko&quot; }
+    ]
+}
+</pre><h2 id="f8">apply_geko.py</h2><button onclick="c(this)">Copiar</button><pre>&quot;&quot;&quot;Integra la placa Geko dentro del código oficial xiaozhi-esp32.
+Uso: python apply_geko.py &lt;carpeta xiaozhi-esp32&gt;&quot;&quot;&quot;
+import shutil
+import sys
+from pathlib import Path
+
+here = Path(__file__).resolve().parent
+root = Path(sys.argv[1]).resolve()
+
+
+def patch(name, old, new):
+    path = root / name
+    text = path.read_text(encoding=&quot;utf-8&quot;)
+    if new in text:
+        return
+    if text.count(old) != 1:
+        sys.exit(f&quot;ERROR: no pude parchear {name}: {old!r} aparece {text.count(old)} veces&quot;)
+    path.write_text(text.replace(old, new), encoding=&quot;utf-8&quot;)
+    print(&quot;OK&quot;, name)
+
+
+shutil.copytree(here / &quot;geko&quot;, root / &quot;main/boards/geko&quot;, dirs_exist_ok=True)
+
+# 1. Registrar la placa
+patch(&quot;main/Kconfig.projbuild&quot;, &quot;    config BOARD_TYPE_WK_ESP32S3_DEV\n&quot;,
+      &#x27;    config BOARD_TYPE_GEKO\n        bool &quot;Geko IA&quot;\n        depends on IDF_TARGET_ESP32S3\n&#x27;
+      &quot;    config BOARD_TYPE_WK_ESP32S3_DEV\n&quot;)
+patch(&quot;main/Kconfig.projbuild&quot;,
+      &quot;BOARD_TYPE_BREAD_COMPACT_WIFI_LCD || BOARD_TYPE_BREAD_COMPACT_ESP32_LCD || &quot;,
+      &quot;BOARD_TYPE_GEKO || BOARD_TYPE_BREAD_COMPACT_WIFI_LCD || BOARD_TYPE_BREAD_COMPACT_ESP32_LCD || &quot;)
+patch(&quot;main/CMakeLists.txt&quot;, &quot;elseif(CONFIG_BOARD_TYPE_WK_ESP32S3_DEV)\n&quot;,
+      &#x27;elseif(CONFIG_BOARD_TYPE_GEKO)\n    set(BOARD_DIR &quot;geko&quot;)\n&#x27;
+      &quot;    set(BUILTIN_TEXT_FONT font_noto_sans_basic_20_4)\n&quot;
+      &quot;    set(BUILTIN_ICON_FONT font_material_symbols_20_4)\n&quot;
+      &quot;    set(DEFAULT_EMOJI_COLLECTION noto-color-emoji_64)\n&quot;
+      &quot;elseif(CONFIG_BOARD_TYPE_WK_ESP32S3_DEV)\n&quot;)
+patch(&quot;main/CMakeLists.txt&quot;, &quot;                        esp_pm\n                        esp_psram\n&quot;,
+      &quot;                        esp_pm\n                        esp_http_server\n                        esp_psram\n&quot;)
+
+# 2. El reloj del sistema queda en UTC; el país se elige en la página de Geko
+patch(&quot;main/ota.cc&quot;, &quot;ts += (timezone_offset-&gt;valueint * 60 * 1000);&quot;,
+      &quot;/* Geko: la zona horaria la aplica la variable TZ */&quot;)
+
+# 3. Después de responder vuelve a esperar la palabra &quot;Geko&quot;
+patch(&quot;main/application.cc&quot;, &quot;if (listening_mode_ == kListeningModeManualStop) {&quot;,
+      &#x27;if (listening_mode_ == kListeningModeManualStop ||\n&#x27;
+      &#x27;                            Settings(&quot;geko&quot;).GetBool(&quot;only_wake&quot;, true)) {&#x27;)
+</pre><h2 id="f9">sdkconfig.geko</h2><button onclick="c(this)">Copiar</button><pre>CONFIG_BOARD_TYPE_GEKO=y
+
+# Palabra de activación &quot;Geko&quot; (modelo MultiNet en inglés, suena como &quot;gecko&quot;)
+CONFIG_WAKE_WORD_DISABLED=n
+CONFIG_USE_CUSTOM_WAKE_WORD=y
+CONFIG_CUSTOM_WAKE_WORD=&quot;gecko&quot;
+CONFIG_CUSTOM_WAKE_WORD_DISPLAY=&quot;Geko&quot;
+CONFIG_CUSTOM_WAKE_WORD_THRESHOLD=20
+CONFIG_SEND_WAKE_WORD_DATA=y
+CONFIG_SR_MN_CN_NONE=y
+CONFIG_SR_MN_EN_MULTINET7_QUANT=y
+</pre><h2 id="f10">.github/workflows/firmware.yml</h2><button onclick="c(this)">Copiar</button><pre>name: Compilar firmware Geko
+on:
+  workflow_dispatch:
+    inputs:
+      pantalla:
+        description: &quot;Tamaño de la pantalla ST7789&quot;
+        type: choice
+        default: LCD_ST7789_240X320
+        options: [LCD_ST7789_240X320, LCD_ST7789_240X240, LCD_ST7789_240X240_7PIN, LCD_ST7789_240X280, LCD_ST7789_170X320]
+      idioma:
+        description: &quot;Idioma de los textos y sonidos del aparato&quot;
+        type: choice
+        default: ES_ES
+        options: [ES_ES, EN_US, PT_BR]
+
+jobs:
+  firmware:
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:release-v6.1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Descargar Xiaozhi (versión fija)
+        shell: bash
+        run: |
+          git init -q xz
+          git -C xz fetch -q --depth 1 https://github.com/78/xiaozhi-esp32 64fce182127080bcb7854c13206dc37a60ccd217
+          git -C xz checkout -q FETCH_HEAD
+      - name: Añadir Geko y compilar
+        shell: bash
+        run: |
+          source &quot;$IDF_PATH/export.sh&quot;
+          python apply_geko.py xz
+          cp sdkconfig.geko xz/sdkconfig.defaults.board
+          printf &#x27;CONFIG_%s=y\nCONFIG_LANGUAGE_%s=y\n&#x27; &quot;${{ inputs.pantalla }}&quot; &quot;${{ inputs.idioma }}&quot; &gt;&gt; xz/sdkconfig.defaults.board
+          cd xz
+          idf.py -DIDF_TARGET=esp32s3 -DSDKCONFIG_DEFAULTS=&quot;sdkconfig.defaults;sdkconfig.defaults.board&quot; -DBOARD_NAME=geko reconfigure
+          grep -q &#x27;^CONFIG_BOARD_TYPE_GEKO=y&#x27; sdkconfig
+          grep -q &#x27;^CONFIG_USE_CUSTOM_WAKE_WORD=y&#x27; sdkconfig
+          grep -q &#x27;^CONFIG_SR_MN_EN_MULTINET7_QUANT=y&#x27; sdkconfig
+          idf.py build
+          idf.py merge-bin
+          cp build/merged-binary.bin ../geko-firmware.bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: geko-firmware
+          path: geko-firmware.bin
+          if-no-files-found: error
+</pre><h2 id="f11">pc/geko_pc.py</h2><button onclick="c(this)">Copiar</button><pre>&quot;&quot;&quot;Puente de Geko en el PC: abre apps por voz (MCP de Xiaozhi) y conecta Telegram.
+Uso:  python geko_pc.py&quot;&quot;&quot;
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
+from pathlib import Path
+
+CONFIG_FILE = Path(__file__).with_name(&quot;config.json&quot;)
+CFG = {}
+
+
+def load_config():
+    if not CONFIG_FILE.exists():
+        sys.exit(&quot;Falta config.json: copia config.ejemplo.json como config.json y complétalo.&quot;)
+    CFG.update(json.loads(CONFIG_FILE.read_text(encoding=&quot;utf-8-sig&quot;)))
+
+
+def http_json(url, data=None, headers=None, timeout=20):
+    body = None if data is None else json.dumps(data).encode()
+    req = urllib.request.Request(url, data=body, headers={&quot;Content-Type&quot;: &quot;application/json&quot;, **(headers or {})})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode())
+
+
+# ---------- Acciones en el PC (solo lo que está en la lista &quot;apps&quot;) ----------
+def launch(target):
+    if target.startswith((&quot;http://&quot;, &quot;https://&quot;)):
+        webbrowser.open(target)
+    elif os.name == &quot;nt&quot;:
+        os.startfile(target)
+    else:
+        subprocess.Popen([&quot;open&quot; if sys.platform == &quot;darwin&quot; else &quot;xdg-open&quot;, target])
+
+
+def open_app(nombre):
+    key = nombre.strip().lower()
+    target = CFG.get(&quot;apps&quot;, {}).get(key)
+    if not target:
+        return f&quot;No tengo &#x27;{nombre}&#x27; en la lista. Disponibles: {&#x27;, &#x27;.join(CFG.get(&#x27;apps&#x27;, {}))}&quot;
+    try:
+        launch(target)
+    except OSError as e:
+        return f&quot;No pude abrir {nombre}: {e}&quot;
+    return f&quot;Abriendo {nombre}&quot;
+
+
+def youtube(busqueda):
+    launch(&quot;https://www.youtube.com/results?search_query=&quot; + urllib.parse.quote_plus(busqueda))
+    return f&quot;Buscando {busqueda} en YouTube&quot;
+
+
+def spotify(busqueda):
+    launch(&quot;spotify:search:&quot; + urllib.parse.quote(busqueda))
+    return f&quot;Buscando {busqueda} en Spotify&quot;
+
+
+def web(url):
+    if not url.startswith((&quot;http://&quot;, &quot;https://&quot;)):
+        url = &quot;https://&quot; + url
+    launch(url)
+    return &quot;Página abierta&quot;
+
+
+# ---------- Comunicación con el aparato ----------
+def geko(path, data=None):
+    return http_json(f&quot;http://{CFG[&#x27;geko_ip&#x27;]}{path}&quot;, data, {&quot;X-Pin&quot;: str(CFG[&quot;geko_pin&quot;])}, timeout=8)
+
+
+def geko_cmd(**command):
+    try:
+        return geko(&quot;/api/cmd&quot;, command)[&quot;message&quot;]
+    except (urllib.error.URLError, OSError, ValueError, KeyError) as e:
+        return f&quot;No pude hablar con Geko ({e}). Revisa geko_ip y geko_pin.&quot;
+
+
+# ---------- Telegram ----------
+def tg(method, **params):
+    url = f&quot;https://api.telegram.org/bot{CFG[&#x27;telegram_token&#x27;]}/{method}&quot;
+    return http_json(url, params, timeout=40)[&quot;result&quot;]
+
+
+def send_telegram(texto):
+    if not (CFG.get(&quot;telegram_token&quot;) and CFG.get(&quot;telegram_chat_id&quot;)):
+        return &quot;Telegram no está configurado&quot;
+    tg(&quot;sendMessage&quot;, chat_id=CFG[&quot;telegram_chat_id&quot;], text=texto[:4000])
+    return &quot;Mensaje enviado a Telegram&quot;
+
+
+history = []
+
+
+def ask_ai(texto):
+    ia = CFG.get(&quot;ia&quot;, {})
+    if not (ia.get(&quot;url&quot;) and ia.get(&quot;api_key&quot;) and ia.get(&quot;modelo&quot;)):
+        return &quot;Aún no hay API de IA configurada. Escribe /ayuda para ver los comandos.&quot;
+    history.append({&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: texto})
+    del history[:-12]
+    system = {&quot;role&quot;: &quot;system&quot;, &quot;content&quot;: &quot;Eres Geko, un compañero de escritorio cálido y divertido. &quot;
+              &quot;Respondes en el idioma del usuario, breve, das buenos consejos y animas a &quot;
+              &quot;mantener contacto con otras personas.&quot;}
+    try:
+        r = http_json(ia[&quot;url&quot;], {&quot;model&quot;: ia[&quot;modelo&quot;], &quot;messages&quot;: [system, *history]},
+                      {&quot;Authorization&quot;: &quot;Bearer &quot; + ia[&quot;api_key&quot;]}, timeout=60)
+        answer = r[&quot;choices&quot;][0][&quot;message&quot;][&quot;content&quot;]
+    except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError) as e:
+        history.pop()
+        return f&quot;La API de IA falló: {e}&quot;
+    history.append({&quot;role&quot;: &quot;assistant&quot;, &quot;content&quot;: answer})
+    return answer
+
+
+HELP = &quot;&quot;&quot;Comandos de Geko:
+/abrir spotify  (o escribe: geko abre spotify)
+/youtube lofi
+/spotify shakira
+/decir texto  -&gt; aparece en la pantalla
+/alarma 06:30 Despertar
+/recordar 20 Sacar la ropa
+/volumen 60
+/estado
+/parar
+Cualquier otro texto lo responde la API de IA.&quot;&quot;&quot;
+
+
+def handle_text(text):
+    text = text.strip()
+    low = text.lower()
+    for prefix in (&quot;geko abre &quot;, &quot;geko, abre &quot;):
+        if low.startswith(prefix):
+            return open_app(low[len(prefix):])
+    if not text.startswith(&quot;/&quot;):
+        return ask_ai(text)
+    cmd, _, arg = text.partition(&quot; &quot;)
+    cmd, arg = cmd.lower().split(&quot;@&quot;)[0], arg.strip()
+    try:
+        if cmd == &quot;/abrir&quot;:
+            return open_app(arg)
+        if cmd == &quot;/youtube&quot; and arg:
+            return youtube(arg)
+        if cmd == &quot;/spotify&quot; and arg:
+            return spotify(arg)
+        if cmd == &quot;/decir&quot; and arg:
+            return geko_cmd(cmd=&quot;say&quot;, text=arg)
+        if cmd == &quot;/alarma&quot;:
+            hora, _, nombre = arg.partition(&quot; &quot;)
+            h, m = map(int, hora.split(&quot;:&quot;))
+            return geko_cmd(cmd=&quot;add_alarm&quot;, hour=h, minute=m, days=0, text=nombre)
+        if cmd == &quot;/recordar&quot;:
+            minutos, _, nombre = arg.partition(&quot; &quot;)
+            return geko_cmd(cmd=&quot;add_reminder&quot;, minutes=int(minutos), text=nombre)
+        if cmd == &quot;/volumen&quot;:
+            return geko_cmd(cmd=&quot;volume&quot;, value=int(arg))
+        if cmd == &quot;/parar&quot;:
+            return geko_cmd(cmd=&quot;stop&quot;)
+        if cmd == &quot;/estado&quot;:
+            s = geko(&quot;/api/state&quot;)
+            return f&quot;Hora {s[&#x27;time&#x27;]} · volumen {s[&#x27;volume&#x27;]}% · avisos activos: {len(s[&#x27;items&#x27;])}&quot;
+    except ValueError:
+        return &quot;No entendí el formato. Mira /ayuda&quot;
+    except (urllib.error.URLError, OSError, KeyError) as e:
+        return f&quot;No pude hablar con Geko: {e}&quot;
+    return HELP
+
+
+async def telegram_loop():
+    if not CFG.get(&quot;telegram_token&quot;):
+        print(&quot;Telegram desactivado (sin token)&quot;)
+        return
+    offset = 0
+    print(&quot;Telegram activo&quot;)
+    while True:
+        try:
+            for update in await asyncio.to_thread(tg, &quot;getUpdates&quot;, offset=offset, timeout=25):
+                offset = update[&quot;update_id&quot;] + 1
+                msg = update.get(&quot;message&quot;) or {}
+                chat = msg.get(&quot;chat&quot;, {}).get(&quot;id&quot;)
+                text = msg.get(&quot;text&quot;)
+                if not text:
+                    continue
+                if chat != CFG.get(&quot;telegram_chat_id&quot;):
+                    # Nadie más puede controlar tu PC
+                    print(f&quot;Mensaje de chat no autorizado. Tu chat_id es: {chat}&quot;)
+                    await asyncio.to_thread(tg, &quot;sendMessage&quot;, chat_id=chat,
+                                            text=f&quot;Chat no autorizado. Tu chat_id es {chat}&quot;)
+                    continue
+                answer = await asyncio.to_thread(handle_text, text)
+                await asyncio.to_thread(tg, &quot;sendMessage&quot;, chat_id=chat, text=answer[:4000])
+        except Exception as e:  # el puente debe seguir vivo
+            print(&quot;Telegram:&quot;, type(e).__name__, &quot;- reintento en 5 s&quot;)
+            await asyncio.sleep(5)
+
+
+async def events_loop():
+    &quot;&quot;&quot;Reenvía a Telegram las alarmas que suenan en Geko.&quot;&quot;&quot;
+    last = None
+    while True:
+        try:
+            events = (await asyncio.to_thread(geko, &quot;/api/state&quot;))[&quot;events&quot;]
+            newest = max((e[&quot;seq&quot;] for e in events), default=0)
+            if last is not None and newest &lt; last:
+                last = 0  # Geko se reinició
+            if last is not None:
+                for e in events:
+                    if e[&quot;seq&quot;] &gt; last:
+                        await asyncio.to_thread(send_telegram, &quot;Geko: &quot; + e[&quot;text&quot;])
+            last = newest
+        except Exception:
+            pass  # Geko apagado o sin configurar
+        await asyncio.sleep(10)
+
+
+# ---------- Herramientas que la IA de Xiaozhi puede usar (MCP) ----------
+def tool(name, description, arg, func):
+    schema = {&quot;type&quot;: &quot;object&quot;, &quot;properties&quot;: {arg: {&quot;type&quot;: &quot;string&quot;}}, &quot;required&quot;: [arg]}
+    return name, ({&quot;name&quot;: name, &quot;description&quot;: description, &quot;inputSchema&quot;: schema}, arg, func)
+
+
+TOOLS = dict([
+    tool(&quot;pc_abrir_app&quot;, &quot;Open an application or site on the user&#x27;s computer. nombre is one of the &quot;
+         &quot;configured names, e.g. spotify, youtube, google, chrome, calculadora.&quot;, &quot;nombre&quot;, open_app),
+    tool(&quot;pc_youtube&quot;, &quot;Search YouTube on the user&#x27;s computer.&quot;, &quot;busqueda&quot;, youtube),
+    tool(&quot;pc_spotify&quot;, &quot;Search a song or artist in Spotify on the user&#x27;s computer.&quot;, &quot;busqueda&quot;, spotify),
+    tool(&quot;pc_abrir_web&quot;, &quot;Open a web page on the user&#x27;s computer.&quot;, &quot;url&quot;, web),
+    tool(&quot;telegram_enviar&quot;, &quot;Send a text message to the user&#x27;s own Telegram.&quot;, &quot;texto&quot;, send_telegram),
+])
+
+
+def handle_mcp(message):
+    method, mid = message.get(&quot;method&quot;), message.get(&quot;id&quot;)
+    if mid is None:
+        return None
+    reply = {&quot;jsonrpc&quot;: &quot;2.0&quot;, &quot;id&quot;: mid}
+    if method == &quot;initialize&quot;:
+        version = message.get(&quot;params&quot;, {}).get(&quot;protocolVersion&quot;, &quot;2024-11-05&quot;)
+        reply[&quot;result&quot;] = {&quot;protocolVersion&quot;: version, &quot;capabilities&quot;: {&quot;tools&quot;: {}},
+                           &quot;serverInfo&quot;: {&quot;name&quot;: &quot;geko-pc&quot;, &quot;version&quot;: &quot;1.0&quot;}}
+    elif method == &quot;ping&quot;:
+        reply[&quot;result&quot;] = {}
+    elif method == &quot;tools/list&quot;:
+        reply[&quot;result&quot;] = {&quot;tools&quot;: [t[0] for t in TOOLS.values()]}
+    elif method == &quot;tools/call&quot;:
+        params = message.get(&quot;params&quot;, {})
+        entry = TOOLS.get(params.get(&quot;name&quot;))
+        if not entry:
+            reply[&quot;error&quot;] = {&quot;code&quot;: -32602, &quot;message&quot;: &quot;Herramienta desconocida&quot;}
+        else:
+            _, arg, func = entry
+            try:
+                text, failed = func(str(params.get(&quot;arguments&quot;, {})[arg])), False
+            except Exception as e:
+                text, failed = f&quot;Error: {e}&quot;, True
+            reply[&quot;result&quot;] = {&quot;content&quot;: [{&quot;type&quot;: &quot;text&quot;, &quot;text&quot;: text}], &quot;isError&quot;: failed}
+    else:
+        reply[&quot;error&quot;] = {&quot;code&quot;: -32601, &quot;message&quot;: &quot;Método no soportado&quot;}
+    return reply
+
+
+async def mcp_loop():
+    import websockets
+
+    url = CFG.get(&quot;mcp_endpoint&quot;, &quot;&quot;)
+    if not url or &quot;PEGA_AQUI&quot; in url:
+        print(&quot;Control por voz del PC desactivado (falta mcp_endpoint)&quot;)
+        return
+    while True:
+        try:
+            async with websockets.connect(url) as ws:
+                print(&quot;Conectado a Xiaozhi: ya puedes decir «Geko, abre Spotify»&quot;)
+                async for raw in ws:
+                    reply = await asyncio.to_thread(handle_mcp, json.loads(raw))
+                    if reply:
+                        await ws.send(json.dumps(reply))
+        except Exception as e:
+            print(&quot;Xiaozhi MCP:&quot;, type(e).__name__, &quot;- reintento en 5 s&quot;)
+        await asyncio.sleep(5)
+
+
+async def main():
+    load_config()
+    await asyncio.gather(mcp_loop(), telegram_loop(), events_loop())
+
+
+if __name__ == &quot;__main__&quot;:
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass
+</pre><h2 id="f12">pc/config.ejemplo.json</h2><button onclick="c(this)">Copiar</button><pre>{
+  &quot;mcp_endpoint&quot;: &quot;wss://api.xiaozhi.me/mcp/?token=PEGA_AQUI_TU_TOKEN&quot;,
+  &quot;telegram_token&quot;: &quot;&quot;,
+  &quot;telegram_chat_id&quot;: 0,
+  &quot;geko_ip&quot;: &quot;192.168.1.50&quot;,
+  &quot;geko_pin&quot;: &quot;000000&quot;,
+  &quot;ia&quot;: {
+    &quot;url&quot;: &quot;&quot;,
+    &quot;api_key&quot;: &quot;&quot;,
+    &quot;modelo&quot;: &quot;&quot;
+  },
+  &quot;apps&quot;: {
+    &quot;spotify&quot;: &quot;spotify:&quot;,
+    &quot;youtube&quot;: &quot;https://www.youtube.com&quot;,
+    &quot;google&quot;: &quot;https://www.google.com&quot;,
+    &quot;whatsapp&quot;: &quot;https://web.whatsapp.com&quot;,
+    &quot;chrome&quot;: &quot;chrome&quot;,
+    &quot;calculadora&quot;: &quot;calc&quot;,
+    &quot;bloc de notas&quot;: &quot;notepad&quot;,
+    &quot;explorador&quot;: &quot;explorer&quot;
+  }
+}
+</pre><h2 id="f13">pc/requirements.txt</h2><button onclick="c(this)">Copiar</button><pre>websockets&gt;=13
+</pre><h2 id="f14">pc/iniciar.bat</h2><button onclick="c(this)">Copiar</button><pre>@echo off
+cd /d &quot;%~dp0&quot;
+if not exist config.json copy config.ejemplo.json config.json
+py -m pip install -q -r requirements.txt
+py geko_pc.py
+pause
+</pre><script>function c(b){const p=b.nextElementSibling;const done=()=>b.textContent="Copiado";const sel=()=>{const r=document.createRange();r.selectNodeContents(p);getSelection().removeAllRanges();getSelection().addRange(r);b.textContent=document.execCommand("copy")?"Copiado":"Pulsa Ctrl+C"};navigator.clipboard?navigator.clipboard.writeText(p.textContent).then(done,sel):sel()}</script></html>

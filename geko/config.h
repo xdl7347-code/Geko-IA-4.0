@@ -1,0 +1,69 @@
+// Geko IA - pines para ESP32-S3 N16R8 (según tu esquema, sin LED externo)
+#ifndef _BOARD_CONFIG_H_
+#define _BOARD_CONFIG_H_
+
+#include <driver/gpio.h>
+
+#define AUDIO_INPUT_SAMPLE_RATE  16000
+#define AUDIO_OUTPUT_SAMPLE_RATE 24000
+
+// Micrófono INMP441 (VDD 3V3, GND y L/R a GND)
+#define AUDIO_I2S_MIC_GPIO_SCK  GPIO_NUM_42
+#define AUDIO_I2S_MIC_GPIO_WS   GPIO_NUM_40
+#define AUDIO_I2S_MIC_GPIO_DIN  GPIO_NUM_41
+
+// Amplificador MAX98357A (VIN 5V, GND)
+#define AUDIO_I2S_SPK_GPIO_BCLK GPIO_NUM_47
+#define AUDIO_I2S_SPK_GPIO_LRCK GPIO_NUM_48
+#define AUDIO_I2S_SPK_GPIO_DOUT GPIO_NUM_21
+
+// Botones (la otra pata a GND)
+#define BOOT_BUTTON_GPIO        GPIO_NUM_0
+#define VOLUME_UP_BUTTON_GPIO   GPIO_NUM_38
+#define VOLUME_DOWN_BUTTON_GPIO GPIO_NUM_39
+
+// Pantalla ST7789 (VCC 3V3, GND)
+#define DISPLAY_MOSI_PIN        GPIO_NUM_8
+#define DISPLAY_CLK_PIN         GPIO_NUM_9
+#define DISPLAY_CS_PIN          GPIO_NUM_11
+#define DISPLAY_DC_PIN          GPIO_NUM_12
+#define DISPLAY_RST_PIN         GPIO_NUM_13
+#define DISPLAY_BACKLIGHT_PIN   GPIO_NUM_10   // BLK: luz de la pantalla
+#define DISPLAY_BACKLIGHT_OUTPUT_INVERT false
+
+// Tamaño de pantalla: se elige al compilar
+#if defined(CONFIG_LCD_ST7789_240X240) || defined(CONFIG_LCD_ST7789_240X240_7PIN)
+#define DISPLAY_WIDTH    240
+#define DISPLAY_HEIGHT   240
+#define DISPLAY_OFFSET_X 0
+#define DISPLAY_OFFSET_Y 0
+#elif defined(CONFIG_LCD_ST7789_240X280)
+#define DISPLAY_WIDTH    240
+#define DISPLAY_HEIGHT   280
+#define DISPLAY_OFFSET_X 0
+#define DISPLAY_OFFSET_Y 20
+#elif defined(CONFIG_LCD_ST7789_170X320)
+#define DISPLAY_WIDTH    170
+#define DISPLAY_HEIGHT   320
+#define DISPLAY_OFFSET_X 35
+#define DISPLAY_OFFSET_Y 0
+#else  // 240x320
+#define DISPLAY_WIDTH    240
+#define DISPLAY_HEIGHT   320
+#define DISPLAY_OFFSET_X 0
+#define DISPLAY_OFFSET_Y 0
+#endif
+
+#if defined(CONFIG_LCD_ST7789_240X240_7PIN)
+#define DISPLAY_SPI_MODE 3
+#else
+#define DISPLAY_SPI_MODE 0
+#endif
+
+#define DISPLAY_MIRROR_X     false
+#define DISPLAY_MIRROR_Y     false
+#define DISPLAY_SWAP_XY      false
+#define DISPLAY_INVERT_COLOR true    // si los colores salen en negativo, pon false
+#define DISPLAY_RGB_ORDER    LCD_RGB_ELEMENT_ORDER_RGB
+
+#endif

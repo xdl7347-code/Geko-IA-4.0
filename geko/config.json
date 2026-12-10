@@ -1,0 +1,7 @@
+{
+    "type": "geko",
+    "target": "esp32s3",
+    "builds": [
+        { "name": "geko" }
+    ]
+}
